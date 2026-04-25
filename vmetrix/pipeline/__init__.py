@@ -15,7 +15,13 @@ Layered design::
 
 from .bronze_storage import BronzeStorage
 from .catalog import Security, resolve
-from .extract import ExtractResult, extract_last, extract_range
+from .extract import (
+    ExtractResult,
+    extract_batch_last,
+    extract_batch_range,
+    extract_last,
+    extract_range,
+)
 from .load import upsert
 from .orchestrator import (
     DEFAULT_SECURITIES,
@@ -49,6 +55,8 @@ __all__ = [
     "BronzeStorage",
     "DEFAULT_SECURITIES",
     "ExtractResult",
+    "extract_batch_last",
+    "extract_batch_range",
     "RunSummary",
     "Security",
     "SeriesPoint",

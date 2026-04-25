@@ -40,13 +40,27 @@ def _meta_payload(idserie: str, fecha_fin: str) -> dict:
     }]}}
 
 
+def _multi_series_payload(series: str, table: dict) -> dict:
+    """Build a multi-series Banxico payload from a comma-joined ``series`` string.
+
+    Mirrors the real API: comma-separated IDs return one ``bmx.series[]``
+    entry per ID. Single-ID requests degrade to a one-element list.
+    """
+    ids = series.split(",")
+    return {"bmx": {"series": [
+        {"idSerie": sid, "titulo": "test",
+         "datos": [{"fecha": f, "dato": d} for f, d in table[sid]]}
+        for sid in ids
+    ]}}
+
+
 @pytest.fixture
 def fake_api():
     api = MagicMock()
     api.get_values_between.side_effect = lambda series, start_date, end_date: \
-        banxico_payload(series, _RANGE_DATA[series])
+        _multi_series_payload(series, _RANGE_DATA)
     api.get_last_value.side_effect = lambda series: \
-        banxico_payload(series, _LAST_DATA[series])
+        _multi_series_payload(series, _LAST_DATA)
     # UDIS metadata default: horizon = latest UDIS data point in _RANGE_DATA
     api.get_metadata.side_effect = lambda series: _meta_payload(series, "12/04/2026")
     return api
@@ -183,9 +197,13 @@ def test_failed_security_lands_failed_in_silver_only_bronze_immutable(tmp_db, la
     """Bad payload for one security → silver/failed; bronze stays untouched."""
     api = MagicMock()
     def get_values_between(series, start_date, end_date):
-        if series == "SF43773":  # MXN.TPFB → ISO format, will fail Pydantic
-            return banxico_payload(series, [("2026-04-01", "10.5")])
-        return banxico_payload(series, _RANGE_DATA[series])
+        # Batched call: respond per-id with the right payload, swapping in
+        # the bad ISO format only for SF43773 (MXN.TPFB) to trigger Pydantic
+        # rejection on that single series.
+        ids = series.split(",")
+        bad = {"SF43773": [("2026-04-01", "10.5")]}
+        table = {sid: bad.get(sid, _RANGE_DATA[sid]) for sid in ids}
+        return _multi_series_payload(series, table)
     api.get_values_between.side_effect = get_values_between
 
     summary = historical_load(
