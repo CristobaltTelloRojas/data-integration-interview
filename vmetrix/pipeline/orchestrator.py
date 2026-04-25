@@ -32,7 +32,13 @@ from vmetrix.database import LocalDb, get_database
 
 from .bronze_storage import BronzeStorage
 from .catalog import Security, resolve
-from .extract import ExtractResult, extract_last, extract_range
+from .extract import (
+    ExtractResult,
+    extract_batch_last,
+    extract_batch_range,
+    extract_last,
+    extract_range,
+)
 from .load import upsert
 from .parsing import parse_metadata_horizon
 from .schema import apply_schema
@@ -108,6 +114,52 @@ def _normalize_and_load(
         pipeline_name=pipeline_name,
     )
     return upsert(df, db=db)
+
+
+def _record_extracted(
+    sec: Security,
+    extracted: ExtractResult,
+    db: LocalDb,
+    state: dict,
+    pipeline_name: str,
+) -> None:
+    """Per-security normalize+load + state tracking for an *already
+    extracted* result. Used by the batched flow where the API call
+    happened once for many securities."""
+    try:
+        rows = _normalize_and_load(sec, extracted, db, pipeline_name)
+        state["rows"] += rows
+        state["bronze_files"].append(str(extracted.bronze_path))
+        if extracted.silver_passed_path is not None:
+            state["silver_passed_files"].append(str(extracted.silver_passed_path))
+        if extracted.silver_failed_path is not None:
+            state["silver_failed_files"].append(str(extracted.silver_failed_path))
+            logger.warning(
+                "pipeline: security=%s had %d failed rows (silver/failed)",
+                sec.security_name, extracted.n_failed,
+            )
+        if extracted.silver_passed_path is None and extracted.n_failed > 0:
+            state["failed_securities"].append(sec.security_name)
+    except Exception as exc:  # noqa: BLE001
+        state["bronze_files"].append(str(extracted.bronze_path))
+        state["failed_securities"].append(sec.security_name)
+        logger.warning(
+            "pipeline: security=%s failed during load (%s): %s",
+            sec.security_name, type(exc).__name__, exc,
+        )
+
+
+def _mark_batch_failed(
+    secs: list[Security], state: dict, exc: BaseException,
+) -> None:
+    """The batched API call itself failed → no security got data.
+    Mark them all as failed and log once."""
+    for sec in secs:
+        state["failed_securities"].append(sec.security_name)
+    logger.warning(
+        "pipeline: batched call failed for securities=%s (%s): %s",
+        [s.security_name for s in secs], type(exc).__name__, exc,
+    )
 
 
 def _process_one(
@@ -217,15 +269,20 @@ def historical_load(
     )
 
     state = _new_state()
-    for sec in secs:
-        _process_one(
-            sec,
-            lambda s=sec: extract_range(
-                api, bronze, silver, s.idserie, start_date, end_date, run_id=run_id,
-            ),
-            db, state,
-            pipeline_name="historical_load",
+    # All securities share the same window → 1 batched API call instead
+    # of N. The split per-idSerie happens inside extract_batch_range.
+    try:
+        results = extract_batch_range(
+            api, bronze, silver,
+            [s.idserie for s in secs],
+            start_date, end_date,
+            run_id=run_id,
         )
+    except Exception as exc:  # noqa: BLE001
+        _mark_batch_failed(secs, state, exc)
+    else:
+        for sec, extracted in zip(secs, results):
+            _record_extracted(sec, extracted, db, state, "historical_load")
 
     summary = _summary_from_state(run_id, secs, state)
     logger.info("historical_load done: %s", summary)
@@ -382,7 +439,25 @@ def daily_incremental(
     )
 
     state = _new_state()
-    for sec in secs:
+    udis_secs = [s for s in secs if s.security_name == UDIS_NAME]
+    other_secs = [s for s in secs if s.security_name != UDIS_NAME]
+
+    # Non-UDIS go through one batched ``get_last_value`` call.
+    if other_secs:
+        try:
+            results = extract_batch_last(
+                api, bronze, silver,
+                [s.idserie for s in other_secs],
+                run_id=run_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _mark_batch_failed(other_secs, state, exc)
+        else:
+            for sec, extracted in zip(other_secs, results):
+                _record_extracted(sec, extracted, db, state, "daily_incremental")
+
+    # UDIS keeps its own metadata-preflight path (different endpoint).
+    for sec in udis_secs:
         _process_one(
             sec,
             lambda s=sec: _run_security_incremental_extract(
